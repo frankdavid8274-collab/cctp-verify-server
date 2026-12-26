@@ -239,7 +239,7 @@ const licensesHTML = `{{define "licenses"}}
     <div class="table-wrap">
       <table>
         <thead><tr>
-          <th>Licence key</th><th>Owner</th><th>Credits</th><th>Status</th><th>Device</th>
+          <th>Licence key</th><th>Owner</th><th>Status</th><th>Device</th>
           <th>Activated</th><th>Expires</th><th>Last verified</th><th>Actions</th>
         </tr></thead>
         <tbody>
@@ -247,14 +247,6 @@ const licensesHTML = `{{define "licenses"}}
           <tr>
             <td class="key"><code>{{.Key}}</code></td>
             <td>{{.Owner}}</td>
-            <td class="credits">
-              <form method="post" action="/licenses/credits">
-                <input type="hidden" name="id" value="{{.ID}}">
-                <input type="number" min="0" name="limit" value="{{if .Limit}}{{.Limit}}{{end}}" placeholder="unlimited" style="width:96px">
-                <button class="btn small" type="submit">Save</button>
-              </form>
-              <div class="muted">{{.Used}} used{{if .Limit}} / {{.Limit}}{{end}}</div>
-            </td>
             <td><span class="status {{.StatusClass}}">{{.Status}}</span></td>
             <td class="mono" title="{{.Device}}">{{.Device}}</td>
             <td class="time">{{.ActivatedText}}</td>
@@ -273,7 +265,7 @@ const licensesHTML = `{{define "licenses"}}
             </td>
           </tr>
         {{else}}
-          <tr><td colspan="9" class="empty">No licence keys have been generated yet.</td></tr>
+          <tr><td colspan="8" class="empty">No licence keys have been generated yet.</td></tr>
         {{end}}
         </tbody>
       </table>
@@ -356,8 +348,6 @@ type licenseRowData struct {
 	ExpiresText      string
 	ExpiresDate      string
 	LastVerifiedText string
-	Limit            int
-	Used             int
 }
 
 type licensePageData struct {
@@ -437,7 +427,6 @@ func main() {
 	mux.HandleFunc("/", handleNotFound)
 	mux.HandleFunc("/licenses", handleLicenses)
 	mux.HandleFunc("/licenses/create", handleCreateLicense)
-	mux.HandleFunc("/licenses/credits", handleLicenseCredits)
 	mux.HandleFunc("/licenses/revoke", licenseActionHandler("revoke"))
 	mux.HandleFunc("/licenses/restore", licenseActionHandler("restore"))
 	mux.HandleFunc("/licenses/delete", licenseActionHandler("delete"))
@@ -448,8 +437,6 @@ func main() {
 	mux.HandleFunc("/api/not-found", handleIngest)
 	mux.HandleFunc("/api/license/activate", handleLicenseActivate)
 	mux.HandleFunc("/api/license/verify", handleLicenseVerify)
-	mux.HandleFunc("/api/license/usage", handleLicenseUsage)
-	mux.HandleFunc("/api/license/quota", handleLicenseQuota)
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
@@ -912,167 +899,6 @@ func handleLicenseCall(w http.ResponseWriter, r *http.Request, activate bool) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok", "expires_at": expires, "token": licenseToken(device)})
 }
 
-// licenceVerify checks the key/device/token triple used by the licence API.
-// status is "" when the licence is valid, otherwise the refusal status.
-func licenceVerify(ctx context.Context, key, device, token string) (*licenceRow, string, error) {
-	row, err := findLicence(ctx, key)
-	if err != nil {
-		return nil, "", err
-	}
-	switch {
-	case row == nil:
-		return nil, "invalid", nil
-	case row.Revoked:
-		return nil, "revoked", nil
-	case licenceExpired(row):
-		return nil, "expired", nil
-	case row.DeviceID == "" || row.DeviceID != device:
-		return nil, "used", nil
-	}
-	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(token)), []byte(licenseToken(device))) != 1 {
-		return nil, "invalid", nil
-	}
-	return row, "", nil
-}
-
-// handleLicenseUsage records how many caregiver IDs a run is about to check.
-// Same credit rules as the Odibets licence server: NULL acc_limit = unlimited;
-// a number refuses the run once that allowance is used up. The licence row is
-// locked for the whole check so two windows cannot both slip under the limit.
-func handleLicenseUsage(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var body struct {
-		Key      string `json:"key"`
-		DeviceID string `json:"device_id"`
-		Token    string `json:"token"`
-		Accounts int    `json:"accounts"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body."})
-		return
-	}
-	key := normalizeKey(body.Key)
-	device := normalizeDevice(body.DeviceID)
-	if key == "" || device == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "key and device_id are required."})
-		return
-	}
-	if body.Accounts < 0 {
-		body.Accounts = 0
-	}
-	if body.Accounts > 100000 {
-		body.Accounts = 100000
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	if _, status, err := licenceVerify(ctx, key, device, body.Token); err != nil {
-		log.Printf("licence usage verify: %v", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Licence service is unavailable."})
-		return
-	} else if status != "" {
-		writeJSON(w, http.StatusForbidden, map[string]string{"status": status})
-		return
-	}
-
-	tx, err := db.Begin(ctx)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Licence service is unavailable."})
-		return
-	}
-	defer tx.Rollback(ctx)
-
-	var accLimit *int
-	var resetAt *time.Time
-	if err := tx.QueryRow(ctx,
-		`SELECT acc_limit, credit_reset_at FROM cctp_licenses WHERE license_key=$1 FOR UPDATE`, key).
-		Scan(&accLimit, &resetAt); err != nil {
-		log.Printf("licence usage lock: %v", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Licence service is unavailable."})
-		return
-	}
-	if accLimit != nil && *accLimit > 0 {
-		var used int
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(accounts),0) FROM cctp_runs
-			WHERE license_key=$1 AND at >= COALESCE($2::timestamptz, '1970-01-01')`, key, resetAt).Scan(&used); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Licence service is unavailable."})
-			return
-		}
-		if used >= *accLimit {
-			writeJSON(w, http.StatusPaymentRequired, map[string]interface{}{
-				"status": "limit", "used": used, "limit": *accLimit, "error": "Account limit reached."})
-			return
-		}
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO cctp_runs (license_key, at, accounts) VALUES ($1, NOW(), $2)`,
-		key, body.Accounts); err != nil {
-		log.Printf("licence usage insert: %v", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Licence service is unavailable."})
-		return
-	}
-	if err := tx.Commit(ctx); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Licence service is unavailable."})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-// handleLicenseQuota tells the verifier how much of the allowance is used.
-func handleLicenseQuota(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var body struct {
-		Key      string `json:"key"`
-		DeviceID string `json:"device_id"`
-		Token    string `json:"token"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body."})
-		return
-	}
-	key := normalizeKey(body.Key)
-	device := normalizeDevice(body.DeviceID)
-	if key == "" || device == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "key and device_id are required."})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	if _, status, err := licenceVerify(ctx, key, device, body.Token); err != nil {
-		log.Printf("licence quota verify: %v", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Licence service is unavailable."})
-		return
-	} else if status != "" {
-		writeJSON(w, http.StatusForbidden, map[string]string{"status": status})
-		return
-	}
-	var accLimit *int
-	var resetAt *time.Time
-	if err := db.QueryRow(ctx,
-		`SELECT acc_limit, credit_reset_at FROM cctp_licenses WHERE license_key=$1`, key).
-		Scan(&accLimit, &resetAt); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Licence service is unavailable."})
-		return
-	}
-	var used int
-	if err := db.QueryRow(ctx, `SELECT COALESCE(SUM(accounts),0) FROM cctp_runs
-		WHERE license_key=$1 AND at >= COALESCE($2::timestamptz, '1970-01-01')`, key, resetAt).Scan(&used); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Licence service is unavailable."})
-		return
-	}
-	lim := 0
-	if accLimit != nil {
-		lim = *accLimit
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok", "used": used, "limit": lim})
-}
-
 // ============================================================
 // Licence admin
 // ============================================================
@@ -1101,12 +927,8 @@ func loadLicencePageData(newKey, errMsg string) (licensePageData, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	rows, err := db.Query(ctx, `
-		SELECT l.id, l.license_key, l.owner_name, l.device_id, l.activated_at, l.expires_at,
-		       l.revoked, l.last_verified_at, l.acc_limit,
-		       COALESCE((SELECT SUM(r.accounts) FROM cctp_runs r
-		                  WHERE r.license_key = l.license_key
-		                    AND r.at >= COALESCE(l.credit_reset_at, '1970-01-01'::timestamptz)), 0)
-		FROM cctp_licenses l ORDER BY l.created_at DESC LIMIT 500`)
+		SELECT id, license_key, owner_name, device_id, activated_at, expires_at, revoked, last_verified_at
+		FROM cctp_licenses ORDER BY created_at DESC LIMIT 500`)
 	if err != nil {
 		return licensePageData{}, err
 	}
@@ -1117,9 +939,7 @@ func loadLicencePageData(newKey, errMsg string) (licensePageData, error) {
 		var key, owner, device string
 		var activated, expires, verified *time.Time
 		var revoked bool
-		var accLimit *int
-		var used int
-		if err := rows.Scan(&id, &key, &owner, &device, &activated, &expires, &revoked, &verified, &accLimit, &used); err != nil {
+		if err := rows.Scan(&id, &key, &owner, &device, &activated, &expires, &revoked, &verified); err != nil {
 			return licensePageData{}, err
 		}
 		status, class := licenceStatus(revoked, expires, device)
@@ -1134,10 +954,6 @@ func loadLicencePageData(newKey, errMsg string) (licensePageData, error) {
 			ActivatedText:    timeText(activated),
 			ExpiresText:      "No expiry",
 			LastVerifiedText: timeText(verified),
-			Used:             used,
-		}
-		if accLimit != nil {
-			row.Limit = *accLimit
 		}
 		if expires != nil {
 			row.ExpiresText = expires.Local().Format("2006-01-02 15:04")
@@ -1282,66 +1098,4 @@ func licenseActionHandler(kind string) http.HandlerFunc {
 		}
 		http.Redirect(w, r, "/licenses", http.StatusSeeOther)
 	}
-}
-
-// handleLicenseCredits stores the allowance (acc_limit) for a key. Empty or 0
-// means unlimited. Changing the number starts a fresh counting window; saving
-// the same number again must NOT reset it (that would hand out free credits).
-func handleLicenseCredits(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !validSession(r) {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-		return
-	}
-	_ = r.ParseForm()
-	id, err := strconv.ParseInt(r.FormValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		http.Error(w, "Invalid licence id", http.StatusBadRequest)
-		return
-	}
-	raw := strings.TrimSpace(r.FormValue("limit"))
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-
-	if raw == "" {
-		if _, err := db.Exec(ctx, `UPDATE cctp_licenses SET acc_limit=NULL WHERE id=$1`, id); err != nil {
-			http.Error(w, "Could not update the credits", http.StatusInternalServerError)
-			return
-		}
-		http.Redirect(w, r, "/licenses", http.StatusSeeOther)
-		return
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < 0 {
-		http.Error(w, "Credits must be a number", http.StatusBadRequest)
-		return
-	}
-	if n == 0 {
-		if _, err := db.Exec(ctx, `UPDATE cctp_licenses SET acc_limit=NULL WHERE id=$1`, id); err != nil {
-			http.Error(w, "Could not update the credits", http.StatusInternalServerError)
-			return
-		}
-		http.Redirect(w, r, "/licenses", http.StatusSeeOther)
-		return
-	}
-	if n > 1000000000 {
-		http.Error(w, "That number is too large", http.StatusBadRequest)
-		return
-	}
-	if _, err := db.Exec(ctx, `
-		UPDATE cctp_licenses
-		   SET acc_limit = $1,
-		       credit_reset_at = CASE
-		           WHEN acc_limit IS DISTINCT FROM $1::integer THEN NOW()
-		           ELSE credit_reset_at
-		       END
-		 WHERE id = $2`, n, id); err != nil {
-		log.Printf("licence credits: %v", err)
-		http.Error(w, "Could not update the credits", http.StatusInternalServerError)
-		return
-	}
-	http.Redirect(w, r, "/licenses", http.StatusSeeOther)
 }
