@@ -163,26 +163,28 @@ const notFoundHTML = `{{define "notfound"}}
   <div class="summary-grid">
     <div class="metric"><span>Missing details</span><strong>{{.Total}}</strong><small>Confirmed RECORD NOT FOUND rows</small></div>
     <div class="metric"><span>Showing</span><strong>{{.Showing}}</strong><small>{{if .Rows}}Page {{.Page}} of {{.Pages}}{{else}}No rows{{end}}</small></div>
-    <div class="metric"><span>Station</span><strong>{{if .Client}}{{.Client}}{{else}}All{{end}}</strong><small>Filter</small></div>
+    <div class="metric"><span>Licence key</span><strong>{{if .LicenseKey}}{{.LicenseKey}}{{else}}All{{end}}</strong><small>{{if .Client}}Station: {{.Client}}{{else}}Filter by key{{end}}</small></div>
   </div>
   <section class="panel">
     <form method="get" action="/" class="toolbar">
       <input class="search" name="q" placeholder="Search caregiver, ID, county, location..." value="{{.Q}}">
       <input class="search" name="client_id" placeholder="Station / client" value="{{.Client}}">
+      <input class="search" name="license_key" placeholder="Licence key" value="{{.LicenseKey}}">
       <button class="btn primary" type="submit">Search</button>
       <a class="btn ghost" href="/">Clear</a>
     </form>
     <div class="table-wrap">
       <table>
         <thead><tr>
-          <th>Reported</th><th>Station</th><th>Caregiver ID</th><th>Caregiver</th><th>Enrolment No</th>
+          <th>Reported</th><th>Station</th><th>Licence key</th><th>Caregiver ID</th><th>Caregiver</th><th>Enrolment No</th>
           <th>County</th><th>Constituency</th><th>Location</th><th>Sub Location</th><th>Result</th>
         </tr></thead>
         <tbody>
         {{range .Rows}}
-          <tr title="Report: {{.ReportFile}} · Workbook: {{.InputFile}}">
+          <tr title="Report: {{.ReportFile}} · Workbook: {{.InputFile}} · Device: {{.DeviceID}}">
             <td class="time">{{.CreatedText}}</td>
             <td>{{.ClientID}}</td>
+            <td class="mono">{{.LicenseKey}}</td>
             <td class="mono">{{.CaregiverID}}</td>
             <td class="strong">{{.Caregiver}}</td>
             <td>{{.EnrolmentNo}}</td>
@@ -193,7 +195,7 @@ const notFoundHTML = `{{define "notfound"}}
             <td><span class="badge">{{.Status}}</span></td>
           </tr>
         {{else}}
-          <tr><td colspan="10" class="empty">No missing-detail records match this view.</td></tr>
+          <tr><td colspan="11" class="empty">No missing-detail records match this view.</td></tr>
         {{end}}
         </tbody>
       </table>
@@ -226,7 +228,7 @@ const licensesHTML = `{{define "licenses"}}
   {{end}}
   {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
   <section class="panel">
-    <div class="panel-head"><h2>Generate a licence key</h2><p class="muted">The first laptop that activates a key is bound to it. Use Reset device to move it.</p></div>
+    <div class="panel-head"><h2>Generate a licence key</h2><p class="muted">The first laptop that activates a key is permanently bound to it. To activate another laptop, generate a new key.</p></div>
     <form method="post" action="/licenses/create" class="form-grid" autocomplete="off">
       <label>Owner name<input type="text" name="owner_name" placeholder="Officer / station" required></label>
       <label>Expiry date (optional)<input type="date" name="expires_at"></label>
@@ -256,10 +258,9 @@ const licensesHTML = `{{define "licenses"}}
               {{else}}
               <form method="post" action="/licenses/revoke"><input type="hidden" name="id" value="{{.ID}}"><button class="btn small danger" type="submit">Revoke</button></form>
               {{end}}
-              {{if .HasDevice}}
-              <form method="post" action="/licenses/reset-device"><input type="hidden" name="id" value="{{.ID}}"><button class="btn small" type="submit">Reset device</button></form>
-              {{end}}
+              <a class="btn small" href="/?license_key={{.Key}}">Missing</a>
               <form method="post" action="/licenses/expiry"><input type="hidden" name="id" value="{{.ID}}"><input type="date" name="expires_at" value="{{.ExpiresDate}}"><button class="btn small" type="submit">Save expiry</button></form>
+              <form method="post" action="/licenses/delete" onsubmit="return confirm('Delete this licence key permanently?');"><input type="hidden" name="id" value="{{.ID}}"><button class="btn small danger" type="submit">Delete</button></form>
             </td>
           </tr>
         {{else}}
@@ -305,6 +306,8 @@ var pageTemplates = template.Must(template.New("root").Parse(headHTML + navHTML 
 type notFoundRow struct {
 	CreatedText  string
 	ClientID     string
+	LicenseKey   string
+	DeviceID     string
 	ReportFile   string
 	InputFile    string
 	EnrolmentNo  string
@@ -318,17 +321,18 @@ type notFoundRow struct {
 }
 
 type notFoundPageData struct {
-	Title   string
-	Active  string
-	Rows    []notFoundRow
-	Total   int
-	Showing string
-	Page    int
-	Pages   int
-	Q       string
-	Client  string
-	PrevURL string
-	NextURL string
+	Title      string
+	Active     string
+	Rows       []notFoundRow
+	Total      int
+	Showing    string
+	Page       int
+	Pages      int
+	Q          string
+	Client     string
+	LicenseKey string
+	PrevURL    string
+	NextURL    string
 }
 
 type licenseRowData struct {
@@ -338,7 +342,6 @@ type licenseRowData struct {
 	Status           string
 	StatusClass      string
 	Device           string
-	HasDevice        bool
 	Revoked          bool
 	ActivatedText    string
 	ExpiresText      string
@@ -425,7 +428,7 @@ func main() {
 	mux.HandleFunc("/licenses/create", handleCreateLicense)
 	mux.HandleFunc("/licenses/revoke", licenseActionHandler("revoke"))
 	mux.HandleFunc("/licenses/restore", licenseActionHandler("restore"))
-	mux.HandleFunc("/licenses/reset-device", licenseActionHandler("reset"))
+	mux.HandleFunc("/licenses/delete", licenseActionHandler("delete"))
 	mux.HandleFunc("/licenses/expiry", licenseActionHandler("expiry"))
 	mux.HandleFunc("/login", handleLogin)
 	mux.HandleFunc("/logout", handleLogout)
@@ -542,11 +545,12 @@ func handleNotFound(w http.ResponseWriter, r *http.Request) {
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	client := strings.TrimSpace(r.URL.Query().Get("client_id"))
+	licenseKey := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("license_key")))
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	if page < 1 {
 		page = 1
 	}
-	data, err := loadNotFoundPage(q, client, page)
+	data, err := loadNotFoundPage(q, client, licenseKey, page)
 	if err != nil {
 		log.Printf("missing-detail query: %v", err)
 		http.Error(w, "Could not load records", http.StatusInternalServerError)
@@ -555,12 +559,15 @@ func handleNotFound(w http.ResponseWriter, r *http.Request) {
 	render(w, "notfound", data)
 }
 
-func loadNotFoundPage(q, client string, page int) (notFoundPageData, error) {
+func loadNotFoundPage(q, client, licenseKey string, page int) (notFoundPageData, error) {
 	if len(q) > 100 {
 		q = q[:100]
 	}
 	if len(client) > 100 {
 		client = client[:100]
+	}
+	if len(licenseKey) > 120 {
+		licenseKey = licenseKey[:120]
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -568,11 +575,12 @@ func loadNotFoundPage(q, client string, page int) (notFoundPageData, error) {
 	where := `WHERE ($1='' OR caregiver_id ILIKE '%'||$1||'%' OR caregiver ILIKE '%'||$1||'%' OR
 		enrolment_no ILIKE '%'||$1||'%' OR county ILIKE '%'||$1||'%' OR constituency ILIKE '%'||$1||'%' OR
 		location ILIKE '%'||$1||'%' OR sub_location ILIKE '%'||$1||'%' OR client_id ILIKE '%'||$1||'%' OR
-		report_file ILIKE '%'||$1||'%')
-		AND ($2='' OR client_id=$2)`
+		license_key ILIKE '%'||$1||'%' OR device_id ILIKE '%'||$1||'%' OR report_file ILIKE '%'||$1||'%')
+		AND ($2='' OR client_id=$2)
+		AND ($3='' OR license_key=$3)`
 
 	var total int
-	if err := db.QueryRow(ctx, `SELECT count(*) FROM cctp_not_found `+where, q, client).Scan(&total); err != nil {
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM cctp_not_found `+where, q, client, licenseKey).Scan(&total); err != nil {
 		return notFoundPageData{}, err
 	}
 	pages := (total + pageSize - 1) / pageSize
@@ -585,11 +593,11 @@ func loadNotFoundPage(q, client string, page int) (notFoundPageData, error) {
 	offset := (page - 1) * pageSize
 
 	rows, err := db.Query(ctx, `
-		SELECT id, created_at, client_id, report_file, input_file,
+		SELECT id, created_at, client_id, license_key, device_id, report_file, input_file,
 		       enrolment_no, caregiver, caregiver_id, county, constituency, location, sub_location, status
 		FROM cctp_not_found `+where+`
 		ORDER BY created_at DESC
-		LIMIT $3 OFFSET $4`, q, client, pageSize, offset)
+		LIMIT $4 OFFSET $5`, q, client, licenseKey, pageSize, offset)
 	if err != nil {
 		return notFoundPageData{}, err
 	}
@@ -600,7 +608,7 @@ func loadNotFoundPage(q, client string, page int) (notFoundPageData, error) {
 		var id int64
 		var created time.Time
 		var rec notFoundRow
-		if err := rows.Scan(&id, &created, &rec.ClientID, &rec.ReportFile, &rec.InputFile,
+		if err := rows.Scan(&id, &created, &rec.ClientID, &rec.LicenseKey, &rec.DeviceID, &rec.ReportFile, &rec.InputFile,
 			&rec.EnrolmentNo, &rec.Caregiver, &rec.CaregiverID, &rec.County, &rec.Constituency,
 			&rec.Location, &rec.SubLocation, &rec.Status); err != nil {
 			return notFoundPageData{}, err
@@ -618,32 +626,36 @@ func loadNotFoundPage(q, client string, page int) (notFoundPageData, error) {
 		showing = fmt.Sprintf("%d-%d", offset+1, end)
 	}
 	data := notFoundPageData{
-		Title:   "CCTP Not-Found Monitor",
-		Active:  "notfound",
-		Rows:    list,
-		Total:   total,
-		Showing: showing,
-		Page:    page,
-		Pages:   pages,
-		Q:       q,
-		Client:  client,
+		Title:      "CCTP Not-Found Monitor",
+		Active:     "notfound",
+		Rows:       list,
+		Total:      total,
+		Showing:    showing,
+		Page:       page,
+		Pages:      pages,
+		Q:          q,
+		Client:     client,
+		LicenseKey: licenseKey,
 	}
 	if page > 1 {
-		data.PrevURL = pageURL(q, client, page-1)
+		data.PrevURL = pageURL(q, client, licenseKey, page-1)
 	}
 	if page < pages {
-		data.NextURL = pageURL(q, client, page+1)
+		data.NextURL = pageURL(q, client, licenseKey, page+1)
 	}
 	return data, nil
 }
 
-func pageURL(q, client string, page int) string {
+func pageURL(q, client, licenseKey string, page int) string {
 	v := url.Values{}
 	if q != "" {
 		v.Set("q", q)
 	}
 	if client != "" {
 		v.Set("client_id", client)
+	}
+	if licenseKey != "" {
+		v.Set("license_key", licenseKey)
 	}
 	v.Set("page", strconv.Itoa(page))
 	return "/?" + v.Encode()
@@ -694,6 +706,8 @@ func handleIngest(w http.ResponseWriter, r *http.Request) {
 		Location      string `json:"location"`
 		SubLocation   string `json:"sub_location"`
 		ClientVersion string `json:"client_version"`
+		LicenseKey    string `json:"license_key"`
+		DeviceID      string `json:"device_id"`
 		DedupeKey     string `json:"dedupe_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -710,23 +724,51 @@ func handleIngest(w http.ResponseWriter, r *http.Request) {
 		clientID = "unknown"
 	}
 	reportFile := clean(body.ReportFile, 240)
+	licenseKey := normalizeKey(body.LicenseKey)
+	deviceID := clean(body.DeviceID, 220)
+	if licenseKey == "" || deviceID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "license_key and device_id are required."})
+		return
+	}
 	dedupe := clean(body.DedupeKey, 500)
 	if dedupe == "" {
-		dedupe = clientID + "|" + reportFile + "|" + caregiverID
+		dedupe = clientID + "|" + licenseKey + "|" + reportFile + "|" + caregiverID
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	_, err := db.Exec(ctx, `
+
+	var revoked bool
+	var expires *time.Time
+	var boundDevice string
+	err := db.QueryRow(ctx, `
+		SELECT revoked, expires_at, device_id FROM cctp_licenses WHERE license_key=$1`, licenseKey).
+		Scan(&revoked, &expires, &boundDevice)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "The licence key is not active."})
+		return
+	}
+	if err != nil {
+		log.Printf("missing-detail licence lookup: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Could not validate the licence."})
+		return
+	}
+	if revoked || (expires != nil && !expires.After(time.Now())) || boundDevice != deviceID {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "The licence key is not active on this device."})
+		return
+	}
+
+	_, err = db.Exec(ctx, `
 		INSERT INTO cctp_not_found
 		(client_id, report_file, input_file, row_number, enrolment_no, caregiver, caregiver_id,
-		 sex, dob, county, constituency, location, sub_location, status, client_version, dedupe_key)
-		VALUES ($1,$2,$3,NULLIF($4,0),$5,$6,$7,$8,$9,$10,$11,$12,$13,'RECORD NOT FOUND',$14,$15)
+		 sex, dob, county, constituency, location, sub_location, status, client_version,
+		 license_key, device_id, dedupe_key)
+		VALUES ($1,$2,$3,NULLIF($4,0),$5,$6,$7,$8,$9,$10,$11,$12,$13,'RECORD NOT FOUND',$14,$15,$16,$17)
 		ON CONFLICT (dedupe_key) DO NOTHING`,
 		clientID, reportFile, clean(body.InputFile, 240), body.RowNumber,
 		clean(body.EnrolmentNo, 120), clean(body.Caregiver, 240), caregiverID,
 		clean(body.Sex, 40), clean(body.DOB, 80), clean(body.County, 160),
 		clean(body.Constituency, 160), clean(body.Location, 200), clean(body.SubLocation, 200),
-		clean(body.ClientVersion, 80), dedupe)
+		clean(body.ClientVersion, 80), licenseKey, deviceID, dedupe)
 	if err != nil {
 		log.Printf("not-found insert: %v", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Could not record the missing detail."})
@@ -906,7 +948,6 @@ func loadLicencePageData(newKey, errMsg string) (licensePageData, error) {
 			Status:           status,
 			StatusClass:      class,
 			Device:           device,
-			HasDevice:        device != "",
 			Revoked:          revoked,
 			ActivatedText:    timeText(activated),
 			ExpiresText:      "No expiry",
@@ -1034,8 +1075,8 @@ func licenseActionHandler(kind string) http.HandlerFunc {
 			_, execErr = db.Exec(ctx, `UPDATE cctp_licenses SET revoked=true, revoked_at=NOW() WHERE id=$1`, id)
 		case "restore":
 			_, execErr = db.Exec(ctx, `UPDATE cctp_licenses SET revoked=false, revoked_at=NULL WHERE id=$1`, id)
-		case "reset":
-			_, execErr = db.Exec(ctx, `UPDATE cctp_licenses SET device_id='', activated_at=NULL WHERE id=$1`, id)
+		case "delete":
+			_, execErr = db.Exec(ctx, `DELETE FROM cctp_licenses WHERE id=$1`, id)
 		case "expiry":
 			expires, err := parseExpiryForm(r.FormValue("expires_at"))
 			if err != nil {
